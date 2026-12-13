@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ConfirmProvider } from './components/Modal'
+import { FillProvider } from './components/PowerSchoolFill'
 import { StatusProvider } from './components/Status'
 import { CoursesPage } from './pages/CoursesPage'
 import { LogEntriesPage } from './pages/LogEntriesPage'
@@ -30,29 +31,31 @@ export function App() {
   return (
     <StatusProvider>
       <ConfirmProvider>
-        <div className="shell">
-          <nav className="sidebar" aria-label="Main">
-            <div className="brand">CBE Gradebook</div>
-            {NAV.map((n) => (
-              <button
-                key={n.page}
-                className={page === n.page ? 'nav-item active' : 'nav-item'}
-                aria-current={page === n.page ? 'page' : undefined}
-                onClick={() => navigate(n.page)}
-              >
-                {n.label}
-              </button>
-            ))}
-            <div className="sidebar-foot">Data stays on this computer.</div>
-          </nav>
-          <main className="content">
-            {page === 'gradebooks' && <GradebookPage initialCourseId={target.courseId} navigate={navigate} />}
-            {page === 'students' && <StudentsPage initialStudentId={target.studentId} navigate={navigate} />}
-            {page === 'courses' && <CoursesPage navigate={navigate} />}
-            {page === 'logs' && <LogEntriesPage navigate={navigate} />}
-            {page === 'settings' && <SettingsPage />}
-          </main>
-        </div>
+        <FillProvider>
+          <div className="shell">
+            <nav className="sidebar" aria-label="Main">
+              <div className="brand">CBE Gradebook</div>
+              {NAV.map((n) => (
+                <button
+                  key={n.page}
+                  className={page === n.page ? 'nav-item active' : 'nav-item'}
+                  aria-current={page === n.page ? 'page' : undefined}
+                  onClick={() => navigate(n.page)}
+                >
+                  {n.label}
+                </button>
+              ))}
+              <div className="sidebar-foot">Data stays on this computer.</div>
+            </nav>
+            <main className="content">
+              {page === 'gradebooks' && <GradebookPage initialCourseId={target.courseId} navigate={navigate} />}
+              {page === 'students' && <StudentsPage initialStudentId={target.studentId} navigate={navigate} />}
+              {page === 'courses' && <CoursesPage navigate={navigate} />}
+              {page === 'logs' && <LogEntriesPage navigate={navigate} />}
+              {page === 'settings' && <SettingsPage />}
+            </main>
+          </div>
+        </FillProvider>
       </ConfirmProvider>
     </StatusProvider>
   )

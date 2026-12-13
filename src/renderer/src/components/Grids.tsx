@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  ScoreIndex, formatAverage, formatDueDate, formatGradeLate, formatNumber, formatScore, parseScoreInput, stemAveragesForStudent, toPowerSchoolGrade
+  NO_MARKS, ScoreIndex, describeMarks, formatAverage, formatDueDate, formatGradeMarks, formatNumber, formatScore, hasMarks, parseScoreInput,
+  stemAveragesForStudent, toPowerSchoolGrade
 } from '@shared/grading'
+import { fillStatus } from '@shared/powerschool'
 import { ResizeHandle, STUDENT_COL, assignmentCol, stemCol, useColumnWidths } from './ColumnResize'
+import { describeFillStatus } from './PowerSchoolFill'
 import type { ColumnWidths } from './ColumnResize'
-import type { AverageDecimals, Score } from '@shared/grading'
+import type { AverageDecimals, Score, ScoreMarks } from '@shared/grading'
 import type { CourseGradebook, GradebookAssignment, RosterStudent } from '@shared/types'
 
 const DEFAULT_STUDENT_WIDTH = 208
@@ -51,35 +54,46 @@ function StudentCell({ s, onStudent }: { s: RosterStudent; onStudent: OnStudent 
   )
 }
 
-/** Arming state for the "type this assignment into another app" macro on the PowerSchool grid. */
-export interface MacroControls {
-  armedKey: string | null
-  onArm: (key: string, label: string, values: string[], stems: number) => void
-  onCancel: () => void
+/** What the PowerSchool grid needs to offer a per-assignment "Fill" button. */
+export interface FillControls {
+  running: boolean
+  readOnly: boolean
+  onFill: (assignmentId: number) => void
+  /** Opens the assignment's settings, where the PowerSchool link is set. */
+  onLink: (a: GradebookAssignment) => void
 }
 
-/** What the macro types for a graded cell: the number (with a trailing L when late), or MI (missing) or EX (exempt). */
-const macroValue = (score: Score, late: boolean, number: () => string): string =>
-  score === 'M' ? 'MI' : score === 'E' ? 'EX' : number() + (late ? 'L' : '')
-
-function MacroButton({ macro, macroKey, label, stems, disabledReason, values }: {
-  macro: MacroControls; macroKey: string; label: string; stems: number; disabledReason: string | null; values: () => string[]
-}) {
-  const armed = macro.armedKey === macroKey
+function FillButton({ gb, a, idx, fill }: { gb: CourseGradebook; a: GradebookAssignment; idx: ScoreIndex; fill: FillControls }) {
+  const status = fillStatus(gb, a, idx)
+  if (status.kind === 'unlinked') {
+    return (
+      <button className="fill-btn" disabled={fill.readOnly} onClick={() => fill.onLink(a)} title="Paste this assignment's PowerSchool link to fill it automatically">
+        Link PowerSchool…
+      </button>
+    )
+  }
+  const state = describeFillStatus(a, status)
+  const disabledReason = fill.readOnly
+    ? 'This course is archived.'
+    : status.kind === 'incomplete'
+      ? 'Enter a score, M or E for every student before filling this assignment.'
+      : fill.running
+        ? 'PowerSchool is already being filled.'
+        : null
+  const changed = status.kind === 'ready' && status.changed
   return (
     <button
-      className={armed ? 'macro-btn armed' : 'macro-btn'}
-      aria-pressed={armed}
+      className={changed ? 'fill-btn changed' : 'fill-btn'}
       disabled={!!disabledReason}
-      onClick={() => (armed ? macro.onCancel() : macro.onArm(macroKey, label, values(), stems))}
-      title={disabledReason ?? (armed ? 'Ready to type. Switch to the browser and press the hotkey. Click to cancel.' : 'Load this assignment, then type the whole sheet into another app (e.g. PowerTeacher) with a hotkey')}
+      onClick={() => fill.onFill(a.id)}
+      title={disabledReason ?? `${state}. Open this assignment in PowerSchool, type every grade in and save.`}
     >
-      {armed ? '● Armed' : '⌨ Type'}
+      {status.kind === 'ready' && !status.changed ? '✓ Fill again' : '⇪ Fill'}
     </button>
   )
 }
 
-function AssignmentHeader({ gb, a, empty, onEdit, widths, macro }: { gb: CourseGradebook; a: GradebookAssignment; empty?: number; onEdit?: (a: GradebookAssignment) => void; widths: ColumnWidths; macro?: ReactNode }) {
+function AssignmentHeader({ gb, a, empty, onEdit, widths, action }: { gb: CourseGradebook; a: GradebookAssignment; empty?: number; onEdit?: (a: GradebookAssignment) => void; widths: ColumnWidths; action?: ReactNode }) {
   const stems = a.stemIds.map((id) => gb.stems.find((s) => s.id === id)?.name).filter((n): n is string => !!n)
   const summary = `${a.name}. Maximum ${formatNumber(a.maxPoints)} points, weight ${a.weight}. Due ${formatDueDate(a.dueDate)}. Stems: ${stems.join(', ') || 'none'}.`
   return (
@@ -103,38 +117,47 @@ function AssignmentHeader({ gb, a, empty, onEdit, widths, macro }: { gb: CourseG
       <span className="header-stems">
         {stems.length ? stems.map((s) => <span key={s} className="chip">{s}</span>) : <span className="muted small">no stems</span>}
       </span>
-      {macro}
+      {action}
       <ResizeHandle colKey={assignmentCol(a.id)} current={widths.widthOf(assignmentCol(a.id), DEFAULT_ASSIGNMENT_WIDTH)} widths={widths} label={a.name} />
     </th>
   )
 }
 
-const markClass = (v: Score | null, late = false): string =>
-  v === null ? 'is-empty' : v === 'M' ? 'is-missing' : v === 'E' ? 'is-exempt' : late ? 'is-late' : ''
+/** Late wins the colour when both marks are on; incomplete has its own. */
+const markClass = (v: Score | null, marks: ScoreMarks = NO_MARKS): string =>
+  v === null ? 'is-empty' : v === 'M' ? 'is-missing' : v === 'E' ? 'is-exempt' : marks.late ? 'is-late' : marks.incomplete ? 'is-incomplete' : ''
+
+const sameMarks = (a: ScoreMarks, b: ScoreMarks): boolean => a.late === b.late && a.incomplete === b.incomplete
+
+/** Tooltip for a cell showing a score. */
+const scoreTitle = (v: Score | null, marks: ScoreMarks, empty: string): string | undefined =>
+  v === null ? empty : v === 'M' ? 'Missing: counts as 0' : v === 'E' ? 'Exempt: excluded from grade' : hasMarks(marks) ? describeMarks(marks) : undefined
 
 export function ScoreCell(props: {
   value: Score | null
-  late: boolean
+  marks: ScoreMarks
   max: number
   label: string
   row: number
   col: number
   readOnly: boolean
-  onCommit: (value: Score | null, late: boolean) => Promise<void>
+  onCommit: (value: Score | null, marks: ScoreMarks) => Promise<void>
   /** Focus the input on mount and report when editing ends (Enter, Escape or leaving the cell). Used for click-to-edit cells. */
   autoFocus?: boolean
   onFinish?: () => void
 }) {
-  const { value, late, max, label, row, col, readOnly, onCommit, autoFocus, onFinish } = props
-  const [draft, setDraft] = useState(formatScore(value, late))
+  const { value, marks, max, label, row, col, readOnly, onCommit, autoFocus, onFinish } = props
+  const { late, incomplete } = marks
+  const [draft, setDraft] = useState(formatScore(value, marks))
   const [error, setError] = useState<string | null>(null)
-  const saved = useRef({ value, late })
+  const saved = useRef({ value, marks })
 
   useEffect(() => {
-    saved.current = { value, late }
-    setDraft(formatScore(value, late))
+    const current = { late, incomplete }
+    saved.current = { value, marks: current }
+    setDraft(formatScore(value, current))
     setError(null)
-  }, [value, late])
+  }, [value, late, incomplete])
 
   const commit = async (): Promise<boolean> => {
     const parsed = parseScoreInput(draft, max)
@@ -143,14 +166,14 @@ export function ScoreCell(props: {
       return false
     }
     setError(null)
-    if (parsed.value === saved.current.value && parsed.late === saved.current.late) {
-      setDraft(formatScore(parsed.value, parsed.late))
+    if (parsed.value === saved.current.value && sameMarks(parsed.marks, saved.current.marks)) {
+      setDraft(formatScore(parsed.value, parsed.marks))
       return true
     }
     const previous = saved.current
-    saved.current = { value: parsed.value, late: parsed.late }
+    saved.current = { value: parsed.value, marks: parsed.marks }
     try {
-      await onCommit(parsed.value, parsed.late)
+      await onCommit(parsed.value, parsed.marks)
       return true
     } catch (e) {
       saved.current = previous
@@ -163,7 +186,7 @@ export function ScoreCell(props: {
     document.querySelector<HTMLInputElement>(`input[data-cell="${r}-${c}"]`)?.focus()
 
   return (
-    <td className={`score-cell ${markClass(value, late)}${error ? ' has-error' : ''}`}>
+    <td className={`score-cell ${markClass(value, marks)}${error ? ' has-error' : ''}`}>
       <input
         data-cell={`${row}-${col}`}
         value={draft}
@@ -173,7 +196,7 @@ export function ScoreCell(props: {
         disabled={readOnly}
         autoFocus={autoFocus}
         aria-label={value === null ? `${label} (empty)` : label}
-        title={value === null ? 'No grade entered. Enter a score (add L if late), M (missing) or E (exempt).' : value === 'M' ? 'Missing: counts as 0' : value === 'E' ? 'Exempt: excluded from grade' : late ? 'Late' : undefined}
+        title={scoreTitle(value, marks, 'No grade entered. Enter a score (add L if late, I if incomplete), M (missing) or E (exempt).')}
         aria-invalid={error ? true : undefined}
         onChange={(e) => {
           setDraft(e.target.value)
@@ -186,7 +209,7 @@ export function ScoreCell(props: {
             e.preventDefault()
             void commit().then((ok) => ok && (onFinish ? onFinish() : focusCell(row + 1, col)))
           } else if (e.key === 'Escape') {
-            setDraft(formatScore(saved.current.value, saved.current.late))
+            setDraft(formatScore(saved.current.value, saved.current.marks))
             setError(null)
             onFinish?.()
           } else if (onFinish) {
@@ -209,7 +232,7 @@ export function RawScoresGrid(props: {
   gb: CourseGradebook
   readOnly: boolean
   onEditAssignment: (a: GradebookAssignment) => void
-  onSetScore: (assignmentId: number, studentId: number, rawScore: Score | null, late: boolean) => Promise<void>
+  onSetScore: (assignmentId: number, studentId: number, rawScore: Score | null, marks: ScoreMarks) => Promise<void>
   onStudent: OnStudent
 }) {
   const { gb, readOnly, onEditAssignment, onSetScore, onStudent } = props
@@ -239,13 +262,13 @@ export function RawScoresGrid(props: {
                 <ScoreCell
                   key={a.id}
                   value={idx.get(s.id, a.id)}
-                  late={idx.isLate(s.id, a.id)}
+                  marks={idx.marks(s.id, a.id)}
                   max={a.maxPoints}
                   row={r}
                   col={c}
                   readOnly={readOnly}
                   label={`${fullName(s)}, ${a.name}, out of ${formatNumber(a.maxPoints)}`}
-                  onCommit={(v, late) => onSetScore(a.id, s.id, v, late)}
+                  onCommit={(v, marks) => onSetScore(a.id, s.id, v, marks)}
                 />
               ))}
             </tr>
@@ -256,7 +279,7 @@ export function RawScoresGrid(props: {
   )
 }
 
-export function PowerSchoolGrid({ gb, macro, onStudent }: { gb: CourseGradebook; macro: MacroControls; onStudent: OnStudent }) {
+export function PowerSchoolGrid({ gb, fill, onStudent }: { gb: CourseGradebook; fill: FillControls; onStudent: OnStudent }) {
   const idx = new ScoreIndex(gb.scores)
   const widths = useColumnWidths()
   const cols = assignmentCols(gb)
@@ -271,16 +294,7 @@ export function PowerSchoolGrid({ gb, macro, onStudent }: { gb: CourseGradebook;
             {gb.assignments.map((a) => (
               <AssignmentHeader
                 key={a.id} gb={gb} a={a} empty={emptyCount(a.id)} widths={widths}
-                macro={
-                  <MacroButton
-                    macro={macro} macroKey={`ps-${a.id}`} label={`${a.name} (PowerSchool grades)`} stems={a.stemIds.length}
-                    disabledReason={emptyCount(a.id) ? 'Enter a score, M or E for every student before typing this assignment.' : null}
-                    values={() => gb.students.map((s) => {
-                      const score = idx.get(s.id, a.id)!  // The button is disabled while any cell is empty.
-                      return macroValue(score, idx.isLate(s.id, a.id), () => formatGradeLate(toPowerSchoolGrade(score, a.maxPoints), false))
-                    })}
-                  />
-                }
+                action={<FillButton gb={gb} a={a} idx={idx} fill={fill} />}
               />
             ))}
           </tr>
@@ -292,11 +306,11 @@ export function PowerSchoolGrid({ gb, macro, onStudent }: { gb: CourseGradebook;
               {gb.assignments.map((a) => {
                 const score = idx.get(s.id, a.id)
                 const grade = toPowerSchoolGrade(score, a.maxPoints)
-                const late = idx.isLate(s.id, a.id)
+                const marks = idx.marks(s.id, a.id)
                 const cls = grade && score !== 'M' ? `value-cell g${grade}` : `value-cell ${markClass(score)}`
                 return (
-                  <td key={a.id} className={late ? `${cls} is-late` : cls} title={score === null ? 'No grade entered' : score === 'M' ? 'Missing: counts as 0' : score === 'E' ? 'Exempt: excluded from grade' : late ? 'Late' : undefined}>
-                    {score === 'E' ? 'E' : score === 'M' ? '1 (M)' : formatGradeLate(grade, late)}
+                  <td key={a.id} className={`${cls} ${markClass(score, marks)}`.trimEnd()} title={scoreTitle(score, marks, 'No grade entered')}>
+                    {score === 'E' ? 'E' : score === 'M' ? '1 (M)' : formatGradeMarks(grade, marks)}
                   </td>
                 )
               })}

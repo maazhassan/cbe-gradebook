@@ -9,7 +9,8 @@ const text = (max: number) => z.string().max(max)
 const name = text(200)
 const stemIds = z.array(id).max(100)
 const assignment = {
-  name, maxPoints: z.number().finite(), weight: z.number().finite(), dueDate: z.string(), stemIds
+  name, maxPoints: z.number().finite(), weight: z.number().finite(), dueDate: z.string(), stemIds,
+  powerSchoolUrl: z.string().max(2000).nullable().optional()
 }
 const comments = { positiveComment1: text(5000), positiveComment2: text(5000), growthComment: text(5000) }
 
@@ -52,7 +53,7 @@ export const schemas = {
   archiveAssignment: z.tuple([id]),
   unarchiveAssignment: z.tuple([id]),
   listArchivedAssignments: z.tuple([id]),
-  setRawScore: z.tuple([z.object({ assignmentId: id, studentId: id, rawScore: z.union([z.number().finite(), z.enum(['M', 'E'])]).nullable(), late: z.boolean().optional() })]),
+  setRawScore: z.tuple([z.object({ assignmentId: id, studentId: id, rawScore: z.union([z.number().finite(), z.enum(['M', 'E'])]).nullable(), late: z.boolean().optional(), incomplete: z.boolean().optional() })]),
   setSubmittedDate: z.tuple([z.object({ assignmentId: id, studentId: id, submittedDate: z.string().max(10).nullable() })]),
   enrollStudents: z.tuple([z.object({ courseId: id, studentIds: z.array(id).max(500) })]),
   getStudentDashboard: z.tuple([id]),
@@ -64,10 +65,14 @@ export const schemas = {
   restoreBackup: z.tuple([]),
   saveTextFile: z.tuple([z.object({ defaultName: text(200), content: text(20_000_000) })]),
   pickRosterFile: z.tuple([]),
-  armTypingMacro: z.tuple([
-    z.object({ values: z.array(z.string().regex(/^(\d+(\.\d+)?L?|MI|EX)$/)).max(1000), stems: z.number().int().min(0).max(50), label: name })
-  ]),
-  disarmTypingMacro: z.tuple([])
+  openPowerSchool: z.union([z.tuple([]), z.tuple([z.object({ sectionId: id, assignmentId: id })])]),
+  getPowerSchoolPage: z.tuple([]),
+  startPowerSchoolFill: z.tuple([z.object({ courseId: id, assignmentIds: z.array(id).min(1).max(500) })]),
+  cancelPowerSchoolFill: z.tuple([]),
+  getPowerSchoolSignIn: z.tuple([]),
+  savePowerSchoolSignIn: z.tuple([z.object({ username: text(200), password: text(500) })]),
+  forgetPowerSchoolSignIn: z.tuple([]),
+  signOutOfPowerSchool: z.tuple([])
 } satisfies Record<ApiMethod, z.ZodType>
 
 export type Handlers = { [K in ApiMethod]: (...args: Parameters<Api[K]>) => ReturnType<Api[K]> | Awaited<ReturnType<Api[K]>> }

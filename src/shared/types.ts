@@ -20,6 +20,8 @@ export interface Course {
   subjectName: string
   archived: boolean
   activeStudentCount: number
+  /** The PowerSchool class (section) this course's assignments are linked to; set by the first linked assignment. */
+  powerSchoolSectionId: number | null
 }
 
 export interface StudentListItem {
@@ -64,6 +66,11 @@ export interface GradebookAssignment {
   dueDate: string
   sortOrder: number
   stemIds: number[]
+  /** The linked PowerSchool assignment, if any. */
+  psAssignmentId: number | null
+  /** Signature of what was last filled into PowerSchool and saved (see fillSignature), and when. */
+  psFilledSignature: string | null
+  psFilledAt: string | null
 }
 
 export interface RosterStudent {
@@ -122,6 +129,8 @@ export interface AssignmentInput {
   weight: number
   dueDate: string
   stemIds: number[]
+  /** A PowerSchool score page URL to link, '' or null to unlink; leave out to keep the current link. */
+  powerSchoolUrl?: string | null
 }
 
 export type RosterAction =
@@ -134,17 +143,46 @@ export interface RosterImportResult {
   enrolments: number
 }
 
-export interface MacroArmed {
-  accelerator: string
-  /** Epoch milliseconds. */
-  expiresAt: number
-  count: number
+export type FillPhase = 'opening' | 'signin' | 'checking' | 'typing' | 'saving'
+
+export interface FillProgress {
+  courseId: number
+  /** 0-based position of the current assignment in the run. */
+  index: number
+  total: number
+  assignmentId: number
+  label: string
+  phase: FillPhase
+  /** While typing: rows done and rows in the sheet. */
+  row?: number
+  rows?: number
 }
 
-export type MacroEvent =
-  | { kind: 'done'; label: string; count: number }
-  | { kind: 'expired'; label: string }
-  | { kind: 'error'; label: string; message: string }
+export interface FillResult {
+  assignmentId: number
+  label: string
+  /** skipped: not attempted because the run stopped earlier. */
+  status: 'done' | 'failed' | 'cancelled' | 'skipped'
+  message: string
+}
+
+export type PowerSchoolEvent =
+  | { kind: 'progress'; progress: FillProgress }
+  | { kind: 'finished'; courseId: number; results: FillResult[] }
+
+export interface PowerSchoolSignIn {
+  /** Whether a real system keyring is available to encrypt the sign-in and session with (and why not). */
+  storageAvailable: boolean
+  storageProblem: string | null
+  /** The saved username, if a sign-in is saved. The password is never sent back. */
+  username: string | null
+}
+
+export interface PowerSchoolPage {
+  url: string
+  /** The assignment's name, when the page is a score page. */
+  assignmentName: string | null
+}
 
 export type FileResult = { saved: true; path: string } | { saved: false }
 export type RestoreResult = { restored: true; path: string } | { restored: false }
@@ -180,8 +218,8 @@ export interface Api {
   archiveAssignment(id: number): Promise<void>
   unarchiveAssignment(id: number): Promise<void>
   listArchivedAssignments(courseId: number): Promise<GradebookAssignment[]>
-  /** `late` (default false) marks the score as handed in late; it requires a numeric score. */
-  setRawScore(input: { assignmentId: number; studentId: number; rawScore: Score | null; late?: boolean }): Promise<void>
+  /** `late` and `incomplete` (default false, either or both) mark the score; they require a numeric score. */
+  setRawScore(input: { assignmentId: number; studentId: number; rawScore: Score | null; late?: boolean; incomplete?: boolean }): Promise<void>
   /** Only valid for a late grade. `null` clears the date. */
   setSubmittedDate(input: { assignmentId: number; studentId: number; submittedDate: string | null }): Promise<void>
   enrollStudents(input: { courseId: number; studentIds: number[] }): Promise<void>
@@ -199,9 +237,19 @@ export interface Api {
   saveTextFile(input: { defaultName: string; content: string }): Promise<FileResult>
   pickRosterFile(): Promise<PickedFile>
 
-  /** Load values to type into another app when the global hotkey is pressed. Replaces any previously armed column. */
-  armTypingMacro(input: { values: string[]; stems: number; label: string }): Promise<MacroArmed>
-  disarmTypingMacro(): Promise<void>
+  /** Show the PowerSchool window, on the given assignment's score page or (without one) where it was / the home page. */
+  openPowerSchool(target?: { sectionId: number; assignmentId: number }): Promise<void>
+  /** The page open in the PowerSchool window, or null when the window is closed. */
+  getPowerSchoolPage(): Promise<PowerSchoolPage | null>
+  /** Starts filling the assignments, in the given order. Progress and the outcome arrive as PowerSchool events. */
+  startPowerSchoolFill(input: { courseId: number; assignmentIds: number[] }): Promise<void>
+  cancelPowerSchoolFill(): Promise<void>
+  getPowerSchoolSignIn(): Promise<PowerSchoolSignIn>
+  /** Saves (encrypted) the username and password filled into CBE's sign-in page. */
+  savePowerSchoolSignIn(input: { username: string; password: string }): Promise<PowerSchoolSignIn>
+  forgetPowerSchoolSignIn(): Promise<PowerSchoolSignIn>
+  /** Closes the PowerSchool window and deletes its cookies and stored session (the saved sign-in is kept). */
+  signOutOfPowerSchool(): Promise<void>
 }
 
 export type ApiMethod = keyof Api
@@ -213,7 +261,8 @@ export const API_METHODS: readonly ApiMethod[] = [
   'updateStudentComments', 'setEnrollment', 'importRoster',
   'getGradebook', 'createAssignment', 'updateAssignment', 'archiveAssignment', 'unarchiveAssignment', 'listArchivedAssignments', 'setRawScore', 'enrollStudents',
   'getStudentDashboard', 'listLogEntries', 'createLogEntry', 'updateLogEntry', 'setLogEntryArchived', 'createBackup', 'restoreBackup', 'saveTextFile', 'pickRosterFile',
-  'setSubmittedDate', 'armTypingMacro', 'disarmTypingMacro'
+  'setSubmittedDate', 'openPowerSchool', 'getPowerSchoolPage', 'startPowerSchoolFill', 'cancelPowerSchoolFill',
+  'getPowerSchoolSignIn', 'savePowerSchoolSignIn', 'forgetPowerSchoolSignIn', 'signOutOfPowerSchool'
 ]
 
 export type ApiEnvelope<T> = { ok: true; data: T } | { ok: false; error: string }

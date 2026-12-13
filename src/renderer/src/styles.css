@@ -268,32 +268,102 @@ textarea {
   padding: 0.5rem 0.8rem;
   border-radius: var(--radius);
 }
-.macro-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
-.macro-banner kbd {
-  font-family: inherit;
-  font-weight: 600;
-  padding: 0 0.35rem;
-  border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: #fff;
-}
-.macro-btn {
+.fill-btn {
   display: block;
   margin-top: 0.3rem;
   padding: 0.1rem 0.45rem;
   font-size: 0.75rem;
 }
-.macro-btn.armed {
-  background: var(--accent);
+.fill-btn.changed {
   border-color: var(--accent);
-  color: var(--accent-ink);
+  color: var(--accent);
+  font-weight: 600;
+}
+.fill-banner {
+  position: fixed;
+  left: 50%;
+  top: 0.6rem;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  max-width: min(56rem, calc(100vw - 2rem));
+  padding: 0.5rem 0.8rem;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.fill-banner progress {
+  width: 8rem;
+}
+.fill-quick {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.6rem;
+}
+.fill-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 22rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.fill-list li {
+  padding: 0.35rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+}
+.fill-list li:last-child {
+  border-bottom: 0;
+}
+.fill-list .check {
+  display: flex;
+  width: 100%;
+}
+.fill-name {
+  flex: 1;
+}
+.fill-state {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.fill-state.changed {
+  color: var(--accent);
+  font-weight: 600;
+}
+.fill-results {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.fill-results th,
+.fill-results td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.35rem 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+.fill-results .nowrap {
+  white-space: nowrap;
+}
+.fill-failed td:nth-child(2),
+.fill-cancelled td:nth-child(2) {
+  color: var(--danger);
+}
+.fill-done td:nth-child(2) {
+  color: #2d6a3e;
+}
+.input-with-button {
+  display: flex;
+  gap: 0.5rem;
+}
+.input-with-button input {
+  flex: 1;
+  min-width: 0;
 }
 
 .empty {
@@ -472,22 +542,31 @@ span.header-name {
   color: #4b2a78;
   font-weight: 600;
 }
+.is-incomplete,
+.grid .is-incomplete {
+  background: #fde2ef;
+  color: #8a1c55;
+  font-weight: 600;
+}
 .score-cell.is-missing input,
 .score-cell.is-exempt input,
-.score-cell.is-late input {
+.score-cell.is-late input,
+.score-cell.is-incomplete input {
   font: inherit;
   color: inherit;
 }
 .score-cell.is-empty input,
 .score-cell.is-missing input,
 .score-cell.is-exempt input,
-.score-cell.is-late input {
+.score-cell.is-late input,
+.score-cell.is-incomplete input {
   background: transparent;
 }
 .score-cell.is-empty input:focus,
 .score-cell.is-missing input:focus,
 .score-cell.is-exempt input:focus,
-.score-cell.is-late input:focus {
+.score-cell.is-late input:focus,
+.score-cell.is-incomplete input:focus {
   background: #fff;
 }
 .value-cell {
@@ -514,6 +593,10 @@ span.header-name {
 .grid .value-cell.is-late {
   background: #e9ddf5 !important;
   color: #4b2a78;
+}
+.grid .value-cell.is-incomplete {
+  background: #fde2ef !important;
+  color: #8a1c55;
 }
 .late-row {
   display: flex;

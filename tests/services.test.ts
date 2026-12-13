@@ -7,6 +7,7 @@ import * as gb from '../src/main/services/gradebook'
 import * as logs from '../src/main/services/logEntries'
 import { ScoreIndex, stemAveragesForStudent, toPowerSchoolGrade } from '../src/shared/grading'
 import { powerSchoolCsv, rawScoresCsv, stemAveragesCsv } from '../src/shared/export'
+import { fillStatus } from '../src/shared/powerschool'
 import { memoryDb, setup, stemId, subjectId } from './helpers'
 
 let db: Db
@@ -172,6 +173,24 @@ describe('late scores', () => {
     gb.setSubmittedDate(db, { assignmentId: a.id, studentId: ctx.ada.id, submittedDate: null })
     expect(late(a)?.submittedDate).toBeNull()
   })
+  it('incomplete marks a numeric score, alone or with late, and is cleared like late', () => {
+    const a = newAssignment()
+    const mark = (assignmentId: number) => gb.getGradebook(db, ctx.ela.id).scores.find((s) => s.assignmentId === assignmentId && s.studentId === ctx.ada.id)
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 6, incomplete: true })
+    expect(mark(a.id)).toEqual({ assignmentId: a.id, studentId: ctx.ada.id, rawScore: 6, incomplete: true })
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 6, late: true, incomplete: true })
+    expect(mark(a.id)).toMatchObject({ rawScore: 6, late: true, incomplete: true })
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 6 })
+    expect(mark(a.id)).toEqual({ assignmentId: a.id, studentId: ctx.ada.id, rawScore: 6 })
+    for (const bad of ['M', 'E', null] as const) {
+      expect(() => gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: bad, incomplete: true })).toThrow(/numeric score/)
+    }
+    // Incomplete doesn't change the grade: the score counts as entered.
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 9, incomplete: true })
+    expect(powerSchoolCsv(gb.getGradebook(db, ctx.ela.id)).split('\r\n')[1]).toMatch(/^"Lovelace, Ada",4 \(I\)/)
+    expect(rawScoresCsv(gb.getGradebook(db, ctx.ela.id)).split('\r\n')[1]).toMatch(/^"Lovelace, Ada",9I/)
+  })
+
   it('shows on the student dashboard', () => {
     const a = newAssignment()
     gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 8, late: true })
@@ -335,5 +354,72 @@ describe('log entries', () => {
     expect(() => logs.createLogEntry(db, { studentId: ctx.ada.id, title: '  ', body: 'x' })).toThrow(/title/)
     expect(() => logs.createLogEntry(db, { studentId: 9999, title: 't', body: '' })).toThrow(/not found/)
     expect(() => logs.setLogEntryArchived(db, { id: 9999, archived: true })).toThrow(/not found/)
+  })
+})
+
+describe('PowerSchool links', () => {
+  const url = (section: number, assignment: number) =>
+    `https://sis.cbe.ab.ca/teachers/index.html#/classes/assignments/score_assignment?sectionId=${section}&assignmentId=${assignment}`
+
+  it('links on create, sets the course section, and keeps the link on edits that leave it out', () => {
+    const a = newAssignment({ powerSchoolUrl: url(11, 101) })
+    expect(a.psAssignmentId).toBe(101)
+    expect(courses.getCourse(db, ctx.ela.id).powerSchoolSectionId).toBe(11)
+    const edited = gb.updateAssignment(db, { id: a.id, name: 'Essay 2', maxPoints: 10, weight: 1, dueDate: '2026-10-24', stemIds: [] })
+    expect(edited.psAssignmentId).toBe(101)
+  })
+
+  it('rejects non-score-page links, other sections, and a PowerSchool assignment linked twice', () => {
+    expect(() => newAssignment({ powerSchoolUrl: 'https://sis.cbe.ab.ca/teachers/index.html#/home' })).toThrow(/score page/)
+    newAssignment({ powerSchoolUrl: url(11, 101) })
+    expect(() => newAssignment({ name: 'Other', powerSchoolUrl: url(12, 102) })).toThrow(/different PowerSchool class/)
+    expect(() => newAssignment({ name: 'Copy', powerSchoolUrl: url(11, 101) })).toThrow(/already linked to “Essay”/)
+    // A failed link rolls back the whole create.
+    expect(gb.getGradebook(db, ctx.ela.id).assignments.map((x) => x.name)).toEqual(['Essay'])
+  })
+
+  it('unlinking the only link lets the course move to another section; relinking forgets the last fill', () => {
+    const a = newAssignment({ powerSchoolUrl: url(11, 101) })
+    gb.recordPowerSchoolFill(db, { assignmentId: a.id, signature: 'abc' })
+    let row = gb.getGradebook(db, ctx.ela.id).assignments[0]!
+    expect(row.psFilledSignature).toBe('abc')
+    expect(row.psFilledAt).toMatch(/^\d{4}-/)
+    const base = { id: a.id, name: 'Essay', maxPoints: 10, weight: 1, dueDate: '2026-10-24', stemIds: [] }
+    gb.updateAssignment(db, { ...base, powerSchoolUrl: url(11, 101) })
+    expect(gb.getGradebook(db, ctx.ela.id).assignments[0]!.psFilledSignature).toBe('abc')
+    gb.updateAssignment(db, { ...base, powerSchoolUrl: '' })
+    row = gb.getGradebook(db, ctx.ela.id).assignments[0]!
+    expect(row.psAssignmentId).toBeNull()
+    expect(row.psFilledSignature).toBeNull()
+    gb.updateAssignment(db, { ...base, powerSchoolUrl: url(12, 102) })
+    expect(courses.getCourse(db, ctx.ela.id).powerSchoolSectionId).toBe(12)
+  })
+
+  it('an assignment is ready to fill once linked and fully graded, and "changed" until that exact sheet is filled', () => {
+    const a = newAssignment()
+    const status = () => {
+      const g = gb.getGradebook(db, ctx.ela.id)
+      return fillStatus(g, g.assignments[0]!)
+    }
+    expect(status().kind).toBe('unlinked')
+    gb.updateAssignment(db, { id: a.id, name: 'Essay', maxPoints: 10, weight: 1, dueDate: '2026-10-24', stemIds: [], powerSchoolUrl: url(11, 101) })
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ada.id, rawScore: 9 })
+    expect(status()).toEqual({ kind: 'incomplete', empty: 1 })
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ben.id, rawScore: 7, late: true })
+    const ready = status()
+    if (ready.kind !== 'ready') throw new Error('expected ready')
+    expect(ready.values).toEqual([[ctx.ada.id, '4'], [ctx.ben.id, '3L']])
+    expect(ready.changed).toBe(true)
+    gb.recordPowerSchoolFill(db, { assignmentId: a.id, signature: ready.signature })
+    expect(status()).toMatchObject({ kind: 'ready', changed: false })
+    gb.setRawScore(db, { assignmentId: a.id, studentId: ctx.ben.id, rawScore: 'M' })
+    expect(status()).toMatchObject({ kind: 'ready', changed: true })
+  })
+
+  it('remembers an accepted class-list difference per course', () => {
+    expect(courses.getPowerSchoolRosterAck(db, ctx.ela.id)).toBeNull()
+    courses.setPowerSchoolRosterAck(db, { courseId: ctx.ela.id, signature: 'sig' })
+    expect(courses.getPowerSchoolRosterAck(db, ctx.ela.id)).toBe('sig')
+    expect(courses.getPowerSchoolRosterAck(db, ctx.social.id)).toBeNull()
   })
 })

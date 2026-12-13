@@ -1,8 +1,8 @@
-import type { Api, MacroEvent } from '@shared/types'
+import type { Api, PowerSchoolEvent } from '@shared/types'
 
 declare global {
   interface Window {
     api: Api
-    onMacroEvent: (listener: (event: MacroEvent) => void) => () => void
+    onPowerSchoolEvent: (listener: (event: PowerSchoolEvent) => void) => () => void
   }
 }

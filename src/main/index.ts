@@ -1,18 +1,23 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { BrowserWindow, Menu, app, dialog, globalShortcut, session } from 'electron'
+import { BrowserWindow, Menu, app, dialog, session } from 'electron'
 import icon from '../../build/icon.png?asset'
 import { AppError, userVersion } from './db/connection'
 import { listAutomaticBackups, timestamp } from './db/backup'
 import { DbHolder } from './db/holder'
 import { registerIpc } from './ipc'
-import { armMacro, cancelMacro, prepareLinuxGlobalShortcuts, resetLinuxShortcutBinding } from './macro'
+import { cancelFill, closePowerSchool, currentPowerSchoolPage, openPowerSchool, signOutOfPowerSchool, startFill } from './powerschool'
+import { forgetLogin, saveLogin, savedLogin, storageStatus } from './powerschoolSecrets'
+import type { FillItem } from './powerschool'
 import type { Handlers } from './ipc'
 import * as stems from './services/stems'
 import * as courses from './services/courses'
 import * as students from './services/students'
 import * as gradebook from './services/gradebook'
 import * as logEntries from './services/logEntries'
+import { ScoreIndex } from '@shared/grading'
+import { fillStatus } from '@shared/powerschool'
+import type { PowerSchoolEvent, PowerSchoolSignIn } from '@shared/types'
 
 const isDev = !app.isPackaged && !!process.env['ELECTRON_RENDERER_URL']
 let mainWindow: BrowserWindow | null = null
@@ -114,12 +119,51 @@ function buildHandlers(): Handlers {
       if (statSync(file).size > 5_000_000) throw new AppError('That file is too large to be a class roster.')
       return { name: file.split(/[\\/]/).pop() ?? file, text: readFileSync(file, 'utf8') }
     },
-    armTypingMacro: ({ values, stems, label }) => {
-      if (!mainWindow) throw new AppError('The gradebook window is not open.')
-      return armMacro(values, stems, label, mainWindow.webContents)
+    openPowerSchool: (target) => openPowerSchool(target),
+    getPowerSchoolPage: () => currentPowerSchoolPage(),
+    startPowerSchoolFill: ({ courseId, assignmentIds }) => {
+      const gb = gradebook.getGradebook(db(), courseId)
+      if (gb.course.archived) throw new AppError('This course is archived. Reactivate it to fill PowerSchool from it.')
+      const idx = new ScoreIndex(gb.scores)
+      const items = assignmentIds.map((id): FillItem => {
+        const a = gb.assignments.find((x) => x.id === id)
+        if (!a) throw new AppError('Assignment not found.')
+        const status = fillStatus(gb, a, idx)
+        if (status.kind === 'unlinked') throw new AppError(`“${a.name}” isn’t linked to a PowerSchool assignment yet.`)
+        if (status.kind === 'incomplete') throw new AppError(`Enter a score, M or E for every student in “${a.name}” first.`)
+        return {
+          assignmentId: a.id, label: a.name, stems: a.stemIds.length, values: new Map(status.values), signature: status.signature,
+          link: { sectionId: gb.course.powerSchoolSectionId!, assignmentId: a.psAssignmentId! }
+        }
+      })
+      startFill({
+        courseId, courseName: gb.course.name, students: gb.students, items,
+        getRosterAck: () => courses.getPowerSchoolRosterAck(db(), courseId),
+        setRosterAck: (signature) => courses.setPowerSchoolRosterAck(db(), { courseId, signature }),
+        recordFilled: (assignmentId, signature) => gradebook.recordPowerSchoolFill(db(), { assignmentId, signature }),
+        emit: (event: PowerSchoolEvent) => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('powerschool:event', event)
+        }
+      })
     },
-    disarmTypingMacro: () => cancelMacro()
+    cancelPowerSchoolFill: () => cancelFill(),
+    getPowerSchoolSignIn: () => signInInfo(),
+    savePowerSchoolSignIn: async (login) => {
+      await saveLogin(login)
+      return signInInfo()
+    },
+    forgetPowerSchoolSignIn: () => {
+      forgetLogin()
+      return signInInfo()
+    },
+    signOutOfPowerSchool: () => signOutOfPowerSchool()
   }
+}
+
+async function signInInfo(): Promise<PowerSchoolSignIn> {
+  const storage = await storageStatus()
+  const login = storage.available ? await savedLogin() : null
+  return { storageAvailable: storage.available, storageProblem: storage.reason, username: login?.username ?? null }
 }
 
 function createWindow(): void {
@@ -132,7 +176,11 @@ function createWindow(): void {
     }
   })
   mainWindow.once('ready-to-show', () => mainWindow?.show())
-  mainWindow.on('closed', () => (mainWindow = null))
+  mainWindow.on('closed', () => {
+    mainWindow = null
+    // The PowerSchool window belongs to the gradebook; without this it would keep the app running on its own.
+    closePowerSchool()
+  })
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!(isDev && url.startsWith(process.env['ELECTRON_RENDERER_URL']!))) event.preventDefault()
@@ -151,8 +199,6 @@ function lockDownNetwork(): void {
   })
 }
 
-prepareLinuxGlobalShortcuts()
-
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
@@ -164,7 +210,6 @@ else {
   })
 
   void app.whenReady().then(() => {
-    resetLinuxShortcutBinding()
     lockDownNetwork()
     // No File/Edit/View/Window bar in the packaged app. Kept in dev (reload, DevTools) and on macOS, where the menu
     // lives in the system bar and is needed for Cmd+C/V/Q.
@@ -188,10 +233,7 @@ else {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit()
   })
-  app.on('will-quit', () => {
-    cancelMacro()
-    globalShortcut.unregisterAll()
-  })
+  app.on('will-quit', () => closePowerSchool())
   app.on('before-quit', () => {
     try {
       holder?.close()

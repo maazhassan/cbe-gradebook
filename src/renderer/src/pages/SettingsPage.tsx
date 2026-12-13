@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import type { Stem, Subject } from '@shared/types'
+import type { PowerSchoolSignIn, Stem, Subject } from '@shared/types'
 import { useConfirm } from '../components/Modal'
 import { useStatus } from '../components/Status'
 import { errorMessage, getAssignmentOrder, setAssignmentOrder, useLoad } from '../hooks'
@@ -60,6 +60,87 @@ function StemRow({ stem, first, last, onChange }: { stem: Stem; first: boolean; 
       )}
       {error && <span className="field-error" role="alert">{error}</span>}
     </li>
+  )
+}
+
+/** The PowerSchool window's saved session and the optional saved sign-in (filled into CBE's sign-in page). */
+function PowerSchoolSettings() {
+  const status = useStatus()
+  const confirm = useConfirm()
+  const info = useLoad(() => window.api.getPowerSchoolSignIn(), [])
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const run = async (work: Promise<PowerSchoolSignIn>, done: string) => {
+    setBusy(true)
+    try {
+      const next = await work
+      info.setData(() => next)
+      setPassword('')
+      setError(null)
+      status.notify(done)
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+    setBusy(false)
+  }
+  const save = (e: FormEvent) => {
+    e.preventDefault()
+    void run(window.api.savePowerSchoolSignIn({ username, password }), 'PowerSchool sign-in saved.')
+  }
+  const signOut = async () => {
+    const ok = await confirm({
+      title: 'Sign out of PowerSchool?',
+      message: 'This closes the PowerSchool window and deletes its cookies and stored session on this computer. Your saved sign-in (if any) is kept.',
+      confirmLabel: 'Sign out'
+    })
+    if (!ok) return
+    try {
+      await window.api.signOutOfPowerSchool()
+      status.notify('Signed out of PowerSchool on this computer.')
+    } catch (e) {
+      status.fail(errorMessage(e))
+    }
+  }
+
+  const data = info.data
+  return (
+    <section className="panel" aria-labelledby="ps-h">
+      <h2 id="ps-h">PowerSchool</h2>
+      <p className="hint">
+        The PowerSchool window remembers its sign-in between launches for as long as PowerSchool allows, stored encrypted with your system keyring.
+        When it does ask again, a saved sign-in is filled into CBE’s sign-in page and submitted for you (you still approve Duo).
+      </p>
+      {info.error && <p className="field-error" role="alert">{info.error}</p>}
+      {data && !data.storageAvailable && (
+        <p className="banner">Sign-ins can’t be remembered on this computer: {data.storageProblem}</p>
+      )}
+      {data?.storageAvailable && (
+        data.username ? (
+          <div className="row">
+            <span>Saved sign-in: <strong>{data.username}</strong></span>
+            <button disabled={busy} onClick={() => void run(window.api.forgetPowerSchoolSignIn(), 'Saved PowerSchool sign-in deleted.')}>Forget sign-in</button>
+          </div>
+        ) : (
+          <form onSubmit={save} className="row" autoComplete="off">
+            <label className="field">
+              <span>CBE username</span>
+              <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" spellCheck={false} />
+            </label>
+            <label className="field">
+              <span>Password</span>
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
+            </label>
+            <button type="submit" className="primary" disabled={busy || !username.trim() || !password}>Save sign-in</button>
+          </form>
+        )
+      )}
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <p className="hint">Saved only on this computer, never in database backups. If your password changes, forget the sign-in and save the new one.</p>
+      <button onClick={() => void signOut()}>Sign out of PowerSchool…</button>
+    </section>
   )
 }
 
@@ -149,7 +230,7 @@ export function SettingsPage() {
             <dt>App version</dt><dd>{info.data.version}</dd>
           </dl>
         )}
-        <p className="hint">Everything is stored on this computer only. Nothing is uploaded.</p>
+        <p className="hint">Everything is stored on this computer only. Nothing is uploaded; the only thing that leaves it is what the PowerSchool fill types into PowerSchool.</p>
         <div className="row">
           <button className="primary" disabled={busy} onClick={() => void backup()}>Create backup…</button>
           <button disabled={busy} onClick={() => void restore()}>Restore backup…</button>
@@ -164,6 +245,8 @@ export function SettingsPage() {
           </details>
         )}
       </section>
+
+      <PowerSchoolSettings />
 
       <section className="panel" aria-labelledby="order-h">
         <h2 id="order-h">Gradebook</h2>

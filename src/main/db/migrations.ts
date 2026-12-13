@@ -184,10 +184,30 @@ ALTER TABLE grades ADD COLUMN submitted_date TEXT
   CHECK (submitted_date IS NULL OR submitted_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]');
 `
 
+// Links to PowerSchool (PowerTeacher Pro). A course maps to one PowerSchool section; each assignment to at most one
+// PowerSchool assignment, and no PowerSchool assignment to two gradebook assignments.
+// ps_roster_ack: signature of a class-list difference the teacher chose to continue past (see rosterSignature).
+// ps_filled_signature/_at: what was last filled and saved (see fillSignature), for "changed since last fill".
+const powerSchoolLinks = `
+ALTER TABLE courses ADD COLUMN ps_section_id INTEGER CHECK (ps_section_id IS NULL OR ps_section_id > 0);
+ALTER TABLE courses ADD COLUMN ps_roster_ack TEXT;
+ALTER TABLE assignments ADD COLUMN ps_assignment_id INTEGER CHECK (ps_assignment_id IS NULL OR ps_assignment_id > 0);
+ALTER TABLE assignments ADD COLUMN ps_filled_signature TEXT;
+ALTER TABLE assignments ADD COLUMN ps_filled_at TEXT;
+CREATE UNIQUE INDEX assignments_ps_assignment ON assignments (ps_assignment_id) WHERE ps_assignment_id IS NOT NULL;
+`
+
+// An incomplete mark, like late, only ever goes with a scored (numeric) grade, and can be combined with late.
+const incompleteGrades = `
+ALTER TABLE grades ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0 CHECK (incomplete IN (0, 1));
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial schema and seed data', sql: initialSchema },
   { version: 2, name: 'missing and exempt grade statuses', sql: gradeStatus },
   { version: 3, name: 'assignment due dates', sql: assignmentDueDate },
   { version: 4, name: 'student log entries', sql: logEntries },
-  { version: 5, name: 'late grades', sql: lateGrades }
+  { version: 5, name: 'late grades', sql: lateGrades },
+  { version: 6, name: 'PowerSchool links', sql: powerSchoolLinks },
+  { version: 7, name: 'incomplete grades', sql: incompleteGrades }
 ]

@@ -3,3 +3,4 @@ out
 release
 *.sqlite
 *.log
+score_assignment*.txt

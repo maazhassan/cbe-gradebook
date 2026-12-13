@@ -17,6 +17,19 @@ export const MISSING = 'M'
 export const EXEMPT = 'E'
 /** Typed after a number to mark it late: "26L". */
 export const LATE_SUFFIX = 'L'
+/** Typed after a number to mark it incomplete: "26I" (or "26LI" for both). */
+export const INCOMPLETE_SUFFIX = 'I'
+
+/**
+ * Marks that go with a numeric score: handed in late, and/or incomplete. Either, both or neither; they never go with
+ * a blank, missing or exempt score. Neither changes the grade: the score counts as entered.
+ */
+export interface ScoreMarks {
+  late: boolean
+  incomplete: boolean
+}
+export const NO_MARKS: ScoreMarks = Object.freeze({ late: false, incomplete: false })
+export const hasMarks = (m: ScoreMarks): boolean => m.late || m.incomplete
 
 /** Blank (null/undefined) and exempt -> blank grade. Missing is a zero. Percentage is never rounded before thresholds. */
 export function toPowerSchoolGrade(
@@ -86,6 +99,8 @@ export interface ScoreRecord {
   rawScore: Score
   /** Handed in late. Only ever set together with a numeric score; absent means on time. */
   late?: boolean
+  /** Incomplete. Only ever set together with a numeric score; absent means complete. */
+  incomplete?: boolean
   /** ISO date a late assignment was handed in. Only meaningful when `late`. */
   submittedDate?: string | null
 }
@@ -100,6 +115,13 @@ export class ScoreIndex {
   }
   isLate(studentId: number, assignmentId: number): boolean {
     return this.map.get(`${studentId}:${assignmentId}`)?.late === true
+  }
+  isIncomplete(studentId: number, assignmentId: number): boolean {
+    return this.map.get(`${studentId}:${assignmentId}`)?.incomplete === true
+  }
+  marks(studentId: number, assignmentId: number): ScoreMarks {
+    const r = this.map.get(`${studentId}:${assignmentId}`)
+    return { late: r?.late === true, incomplete: r?.incomplete === true }
   }
   submittedDate(studentId: number, assignmentId: number): string | null {
     return this.map.get(`${studentId}:${assignmentId}`)?.submittedDate ?? null
@@ -179,27 +201,34 @@ export function validateRawScore(value: unknown, maxPoints: number): string | nu
 
 const DECIMAL = /^[+]?(\d+(\.\d*)?|\.\d+)$/
 
-export type ScoreParse = { ok: true; value: Score | null; late: boolean } | { ok: false; error: string }
+export type ScoreParse = { ok: true; value: Score | null; marks: ScoreMarks } | { ok: false; error: string }
 
 /**
  * Parse text typed into a grid cell. Empty text is a blank score, not zero. "M"/"E" (any case) are missing/exempt.
- * A trailing "L" marks a late score ("26L"); it needs a numeric score in front of it.
+ * Trailing letters mark a numeric score late ("26L"), incomplete ("26I") or both ("26LI" or "26IL"), any case.
  */
 export function parseScoreInput(text: string, maxPoints: number): ScoreParse {
   let trimmed = text.trim()
-  if (trimmed === '') return { ok: true, value: null, late: false }
+  if (trimmed === '') return { ok: true, value: null, marks: NO_MARKS }
   const letter = trimmed.toUpperCase()
-  if (letter === MISSING || letter === EXEMPT) return { ok: true, value: letter, late: false }
-  const late = letter.endsWith(LATE_SUFFIX)
-  if (late) {
+  if (letter === MISSING || letter === EXEMPT) return { ok: true, value: letter, marks: NO_MARKS }
+  const marks = { late: false, incomplete: false }
+  for (;;) {
+    const last = trimmed.slice(-1).toUpperCase()
+    const key = last === LATE_SUFFIX ? 'late' : last === INCOMPLETE_SUFFIX ? 'incomplete' : null
+    if (!key) break
+    if (marks[key]) return { ok: false, error: `Type ${last} only once.` }
+    marks[key] = true
     trimmed = trimmed.slice(0, -1).trimEnd()
-    if (trimmed === '') return { ok: false, error: 'A late score needs a number, e.g. 26L.' }
   }
+  if (hasMarks(marks) && trimmed === '') return { ok: false, error: 'A late or incomplete mark needs a number, e.g. 26L or 26I.' }
   if (trimmed.startsWith('-')) return { ok: false, error: 'Score cannot be negative.' }
-  if (!DECIMAL.test(trimmed)) return { ok: false, error: 'Enter a number (add L if late), M (missing), E (exempt), or leave blank.' }
+  if (!DECIMAL.test(trimmed)) {
+    return { ok: false, error: 'Enter a number (add L if late, I if incomplete), M (missing), E (exempt), or leave blank.' }
+  }
   const value = Number(trimmed)
   const error = validateRawScore(value, maxPoints)
-  return error ? { ok: false, error } : { ok: true, value, late }
+  return error ? { ok: false, error } : { ok: true, value, marks }
 }
 
 /** Same string rules for a form field holding a positive decimal (max points). */
@@ -208,14 +237,22 @@ export function parsePositiveNumber(text: string): number | null {
   return DECIMAL.test(trimmed) ? Number(trimmed) : null
 }
 
-/** Cell/label text for a score: the number (plus "L" when late), or the letter for a missing/exempt mark. */
-export function formatScore(value: Score | null, late = false): string {
+/** Cell/label text for a score: the number (plus "L" when late, "I" when incomplete), or the letter for a missing/exempt mark. */
+export function formatScore(value: Score | null, marks: ScoreMarks = NO_MARKS): string {
   if (value === null) return ''
   if (typeof value !== 'number') return value
-  return formatNumber(value) + (late ? LATE_SUFFIX : '')
+  return formatNumber(value) + (marks.late ? LATE_SUFFIX : '') + (marks.incomplete ? INCOMPLETE_SUFFIX : '')
 }
 
-/** PowerSchool shows a late grade as "3 (L)". */
-export function formatGradeLate(value: PowerSchoolGrade | null, late: boolean): string {
-  return late && value !== null ? `${value} (${LATE_SUFFIX})` : formatGrade(value)
+/** A PowerSchool grade with its marks, as PowerSchool lists them: "3 (L)", "3 (I)", "3 (L, I)". */
+export function formatGradeMarks(value: PowerSchoolGrade | null, marks: ScoreMarks): string {
+  if (value === null || !hasMarks(marks)) return formatGrade(value)
+  const letters = [marks.late && LATE_SUFFIX, marks.incomplete && INCOMPLETE_SUFFIX].filter(Boolean)
+  return `${value} (${letters.join(', ')})`
+}
+
+/** Words for the marks, for tooltips: "Late", "Incomplete", "Late, incomplete". */
+export function describeMarks(marks: ScoreMarks): string {
+  const words = [marks.late && 'late', marks.incomplete && 'incomplete'].filter((w): w is string => !!w).join(', ')
+  return words ? words[0]!.toUpperCase() + words.slice(1) : ''
 }

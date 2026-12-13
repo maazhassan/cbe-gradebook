@@ -1,6 +1,7 @@
 import { AppError, transaction } from '../db/connection'
 import type { Db } from '../db/connection'
 import { validateDueDate, validateMaxPoints, validateRawScore, validateWeight } from '@shared/grading'
+import { parseAssignmentUrl } from '@shared/powerschool'
 import type { Score, ScoreRecord } from '@shared/grading'
 import type { AssignmentInput, CourseGradebook, DashboardCourse, GradebookAssignment, RosterStudent, Stem, StudentDashboard } from '@shared/types'
 import { getCourse } from './courses'
@@ -8,7 +9,10 @@ import { getStudent } from './students'
 
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
 
-interface AssignmentRow { id: number; course_id: number; name: string; max_points: number; weight: number; due_date: string; sort_order: number; archived: number }
+interface AssignmentRow {
+  id: number; course_id: number; name: string; max_points: number; weight: number; due_date: string; sort_order: number; archived: number
+  ps_assignment_id: number | null; ps_filled_signature: string | null; ps_filled_at: string | null
+}
 
 type GradeStatus = 'scored' | 'missing' | 'exempt'
 
@@ -16,7 +20,7 @@ function toScore(rawScore: number, status: GradeStatus): Score {
   return status === 'missing' ? 'M' : status === 'exempt' ? 'E' : rawScore
 }
 
-interface GradeRow { assignment_id: number; student_id: number; raw_score: number; status: GradeStatus; late: number; submitted_date: string | null }
+interface GradeRow { assignment_id: number; student_id: number; raw_score: number; status: GradeStatus; late: number; incomplete: number; submitted_date: string | null }
 
 function toRecord(g: GradeRow): ScoreRecord {
   const record: ScoreRecord = { assignmentId: g.assignment_id, studentId: g.student_id, rawScore: toScore(g.raw_score, g.status) }
@@ -24,6 +28,7 @@ function toRecord(g: GradeRow): ScoreRecord {
     record.late = true
     record.submittedDate = g.submitted_date
   }
+  if (g.incomplete === 1) record.incomplete = true
   return record
 }
 
@@ -37,7 +42,8 @@ function loadAssignments(db: Db, courseId: number, archived = 0): GradebookAssig
     .all(courseId, archived) as { assignment_id: number; stem_id: number }[]
   return rows.map((r) => ({
     id: r.id, name: r.name, maxPoints: r.max_points, weight: r.weight, dueDate: r.due_date, sortOrder: r.sort_order,
-    stemIds: links.filter((l) => l.assignment_id === r.id).map((l) => l.stem_id)
+    stemIds: links.filter((l) => l.assignment_id === r.id).map((l) => l.stem_id),
+    psAssignmentId: r.ps_assignment_id, psFilledSignature: r.ps_filled_signature, psFilledAt: r.ps_filled_at
   }))
 }
 
@@ -64,7 +70,7 @@ export function getGradebook(db: Db, courseId: number): CourseGradebook {
   ).map((s): RosterStudent => ({ id: s.id, firstName: s.first_name, lastName: s.last_name }))
   const scores = (
     db
-      .prepare(`SELECT g.assignment_id, g.student_id, g.raw_score, g.status, g.late, g.submitted_date FROM grades g JOIN assignments a ON a.id = g.assignment_id
+      .prepare(`SELECT g.assignment_id, g.student_id, g.raw_score, g.status, g.late, g.incomplete, g.submitted_date FROM grades g JOIN assignments a ON a.id = g.assignment_id
         WHERE a.course_id = ? AND a.archived = 0`)
       .all(courseId) as unknown as GradeRow[]
   ).map(toRecord)
@@ -102,6 +108,50 @@ function setStemLinks(db: Db, assignmentId: number, subjectId: number, stemIds: 
   for (const stemId of wanted) insert.run(assignmentId, stemId)
 }
 
+const NOT_A_SCORE_PAGE =
+  'That isn’t a PowerSchool score page link. Open the assignment’s score page in PowerSchool and use its address (it contains “score_assignment”).'
+
+/**
+ * Links (or with ''/null unlinks) a PowerSchool assignment; undefined leaves the link alone. The first link sets the
+ * course's PowerSchool section, and later links must be in the same section. A new link forgets the last fill.
+ */
+function applyPowerSchoolLink(db: Db, assignmentId: number, courseId: number, url: string | null | undefined): void {
+  if (url === undefined) return
+  const current = getAssignmentRow(db, assignmentId).ps_assignment_id
+  const forget = 'ps_filled_signature = NULL, ps_filled_at = NULL'
+  const text = (url ?? '').trim()
+  if (!text) {
+    if (current !== null) db.prepare(`UPDATE assignments SET ps_assignment_id = NULL, ${forget}, updated_at = ${NOW} WHERE id = ?`).run(assignmentId)
+    return
+  }
+  const link = parseAssignmentUrl(text)
+  if (!link) throw new AppError(NOT_A_SCORE_PAGE)
+  const others = db
+    .prepare('SELECT COUNT(*) AS n FROM assignments WHERE course_id = ? AND id != ? AND ps_assignment_id IS NOT NULL')
+    .get(courseId, assignmentId) as { n: number }
+  const section = (db.prepare('SELECT ps_section_id FROM courses WHERE id = ?').get(courseId) as { ps_section_id: number | null }).ps_section_id
+  if (others.n > 0 && section !== null && section !== link.sectionId) {
+    throw new AppError(
+      `That link is for a different PowerSchool class (section ${link.sectionId}) than this course’s other linked assignments (section ${section}).`
+    )
+  }
+  const taken = db
+    .prepare(`SELECT a.name, c.name AS course_name FROM assignments a JOIN courses c ON c.id = a.course_id
+      WHERE a.ps_assignment_id = ? AND a.id != ?`)
+    .get(link.assignmentId, assignmentId) as { name: string; course_name: string } | undefined
+  if (taken) throw new AppError(`That PowerSchool assignment is already linked to “${taken.name}” (${taken.course_name}).`)
+  db.prepare(`UPDATE courses SET ps_section_id = ?, updated_at = ${NOW} WHERE id = ?`).run(link.sectionId, courseId)
+  if (current !== link.assignmentId) {
+    db.prepare(`UPDATE assignments SET ps_assignment_id = ?, ${forget}, updated_at = ${NOW} WHERE id = ?`).run(link.assignmentId, assignmentId)
+  }
+}
+
+/** Records that `signature` (see fillSignature) was filled into PowerSchool and saved. */
+export function recordPowerSchoolFill(db: Db, input: { assignmentId: number; signature: string }): void {
+  getAssignmentRow(db, input.assignmentId)
+  db.prepare(`UPDATE assignments SET ps_filled_signature = ?, ps_filled_at = ${NOW} WHERE id = ?`).run(input.signature, input.assignmentId)
+}
+
 export function createAssignment(db: Db, input: { courseId: number } & AssignmentInput): GradebookAssignment {
   const name = validateAssignmentInput(input)
   const course = getCourse(db, input.courseId)
@@ -112,6 +162,7 @@ export function createAssignment(db: Db, input: { courseId: number } & Assignmen
       .prepare('INSERT INTO assignments (course_id, name, max_points, weight, due_date, sort_order) VALUES (?, ?, ?, ?, ?, ?)')
       .run(input.courseId, name, input.maxPoints, input.weight, input.dueDate, next.n)
     setStemLinks(db, Number(lastInsertRowid), course.subjectId, input.stemIds, new Set())
+    applyPowerSchoolLink(db, Number(lastInsertRowid), input.courseId, input.powerSchoolUrl)
     return Number(lastInsertRowid)
   })
   return loadAssignments(db, input.courseId).find((a) => a.id === id)!
@@ -132,6 +183,7 @@ export function updateAssignment(db: Db, input: { id: number } & AssignmentInput
     db.prepare(`UPDATE assignments SET name = ?, max_points = ?, weight = ?, due_date = ?, updated_at = ${NOW} WHERE id = ?`).run(name, input.maxPoints, input.weight, input.dueDate, input.id)
     const linked = db.prepare('SELECT stem_id FROM assignment_stems WHERE assignment_id = ?').all(input.id) as { stem_id: number }[]
     setStemLinks(db, input.id, course.subjectId, input.stemIds, new Set(linked.map((l) => l.stem_id)))
+    applyPowerSchoolLink(db, input.id, existing.course_id, input.powerSchoolUrl)
   })
   return loadAssignments(db, existing.course_id).find((a) => a.id === input.id)!
 }
@@ -154,15 +206,20 @@ export function unarchiveAssignment(db: Db, id: number): void {
   db.prepare(`UPDATE assignments SET archived = 0, updated_at = ${NOW} WHERE id = ?`).run(id)
 }
 
-/** A late mark needs a numeric score. Changing a score to on time (or to blank/M/E) also drops the submitted date. */
-export function setRawScore(db: Db, input: { assignmentId: number; studentId: number; rawScore: Score | null; late?: boolean }): void {
+/**
+ * Late and incomplete marks (either or both) need a numeric score. Changing a score to on time (or to blank/M/E)
+ * also drops the submitted date.
+ */
+export function setRawScore(db: Db, input: { assignmentId: number; studentId: number; rawScore: Score | null; late?: boolean; incomplete?: boolean }): void {
   transaction(db, () => {
     const assignment = getAssignmentRow(db, input.assignmentId)
     assertCourseOpen(db, assignment.course_id)
     const error = validateRawScore(input.rawScore, assignment.max_points)
     if (error) throw new AppError(error)
     const late = input.late === true
+    const incomplete = input.incomplete === true
     if (late && typeof input.rawScore !== 'number') throw new AppError('A late mark needs a numeric score.')
+    if (incomplete && typeof input.rawScore !== 'number') throw new AppError('An incomplete mark needs a numeric score.')
     const enrolled = db
       .prepare(`SELECT 1 FROM course_enrollments e JOIN students s ON s.id = e.student_id
         WHERE e.course_id = ? AND e.student_id = ? AND e.active = 1 AND s.archived = 0`)
@@ -174,10 +231,11 @@ export function setRawScore(db: Db, input: { assignmentId: number; studentId: nu
       const status: GradeStatus = input.rawScore === 'M' ? 'missing' : input.rawScore === 'E' ? 'exempt' : 'scored'
       const raw = typeof input.rawScore === 'number' ? input.rawScore : 0
       db.prepare(
-        `INSERT INTO grades (assignment_id, student_id, raw_score, status, late) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO grades (assignment_id, student_id, raw_score, status, late, incomplete) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (assignment_id, student_id) DO UPDATE SET raw_score = excluded.raw_score, status = excluded.status,
-           late = excluded.late, submitted_date = CASE WHEN excluded.late = 1 THEN grades.submitted_date END, updated_at = ${NOW}`
-      ).run(input.assignmentId, input.studentId, raw, status, late ? 1 : 0)
+           late = excluded.late, incomplete = excluded.incomplete,
+           submitted_date = CASE WHEN excluded.late = 1 THEN grades.submitted_date END, updated_at = ${NOW}`
+      ).run(input.assignmentId, input.studentId, raw, status, late ? 1 : 0, incomplete ? 1 : 0)
     }
   })
 }
@@ -204,7 +262,7 @@ export function getStudentDashboard(db: Db, studentId: number): StudentDashboard
     const assignments = loadAssignments(db, course.id)
     const scores = (
       db
-        .prepare(`SELECT g.assignment_id, g.student_id, g.raw_score, g.status, g.late, g.submitted_date FROM grades g JOIN assignments a ON a.id = g.assignment_id
+        .prepare(`SELECT g.assignment_id, g.student_id, g.raw_score, g.status, g.late, g.incomplete, g.submitted_date FROM grades g JOIN assignments a ON a.id = g.assignment_id
           WHERE a.course_id = ? AND a.archived = 0 AND g.student_id = ?`)
         .all(course.id, studentId) as unknown as GradeRow[]
     ).map(toRecord)

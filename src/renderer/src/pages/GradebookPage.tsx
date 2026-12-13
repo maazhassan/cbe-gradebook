@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { powerSchoolCsv, rawScoresCsv, stemAveragesCsv } from '@shared/export'
-import type { AverageDecimals, Score, ScoreRecord } from '@shared/grading'
-import type { CourseGradebook, GradebookAssignment, MacroArmed } from '@shared/types'
+import type { AverageDecimals, Score, ScoreMarks, ScoreRecord } from '@shared/grading'
+import type { CourseGradebook, GradebookAssignment } from '@shared/types'
 import type { Navigate } from '../App'
 import { ArchivedAssignmentsDialog } from '../components/ArchivedAssignmentsDialog'
 import { AssignmentDialog } from '../components/AssignmentDialog'
 import { EnrolDialog } from '../components/EnrolDialog'
 import { PowerSchoolGrid, RawScoresGrid, StemAveragesGrid } from '../components/Grids'
-import type { MacroControls } from '../components/Grids'
+import type { FillControls } from '../components/Grids'
+import { FillDialog, useFill } from '../components/PowerSchoolFill'
 import { useStatus } from '../components/Status'
 import { errorMessage, getAssignmentOrder, sortAssignments, useLoad } from '../hooks'
 import type { AssignmentOrder } from '../hooks'
@@ -20,60 +21,7 @@ const TABS: { id: Tab; label: string }[] = [
 ]
 const LAST_COURSE = 'gradebook.lastCourse'
 
-const isMac = navigator.userAgent.includes('Mac')
-/** "CommandOrControl+Alt+Shift+G" -> "⌘⌥⇧G" on macOS, "Ctrl+Alt+Shift+G" elsewhere. */
-const showAccelerator = (acc: string): string =>
-  isMac
-    ? acc.replace('CommandOrControl', '⌘').replace('Alt', '⌥').replace('Shift', '⇧').replace(/\+/g, '')
-    : acc.replace('CommandOrControl', 'Ctrl')
-
-type ArmedMacro = MacroArmed & { key: string; label: string }
-
-/** Arms the typing macro in the main process and tracks it until it fires, expires or is cancelled. */
-function useTypingMacro(status: ReturnType<typeof useStatus>): { armed: ArmedMacro | null; controls: MacroControls; secondsLeft: number } {
-  const [armed, setArmed] = useState<ArmedMacro | null>(null)
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(
-    () =>
-      window.onMacroEvent((e) => {
-        setArmed(null)
-        if (e.kind === 'done') status.notify(`Filled in ${e.count} student${e.count === 1 ? '' : 's'} for ${e.label}.`)
-        else if (e.kind === 'expired') status.notify(`Hotkey for ${e.label} expired. Click Type again to re-arm.`)
-        else status.fail(e.message)
-      }),
-    [status]
-  )
-
-  // Leaving the gradebook cancels any armed column.
-  useEffect(() => () => void window.api.disarmTypingMacro().catch(() => {}), [])
-
-  useEffect(() => {
-    if (!armed) return
-    const t = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(t)
-  }, [armed])
-
-  const controls: MacroControls = {
-    armedKey: armed?.key ?? null,
-    onArm: (key, label, values, stems) => {
-      window.api
-        .armTypingMacro({ values, stems, label })
-        .then((r) => {
-          setNow(Date.now())
-          setArmed({ ...r, key, label })
-        })
-        .catch((e: unknown) => status.fail(errorMessage(e)))
-    },
-    onCancel: () => {
-      setArmed(null)
-      void window.api.disarmTypingMacro().catch((e: unknown) => status.fail(errorMessage(e)))
-    }
-  }
-  return { armed, controls, secondsLeft: armed ? Math.max(0, Math.ceil((armed.expiresAt - now) / 1000)) : 0 }
-}
-
-/** Applies the Settings ordering once, so both grids, the CSV exports and the typing macro all see the same column order. */
+/** Applies the Settings ordering once, so both grids, the CSV exports and the PowerSchool fill all see the same column order. */
 function orderedBook(gb: CourseGradebook | null, order: AssignmentOrder): CourseGradebook | null {
   if (!gb || order === 'added') return gb
   return { ...gb, assignments: sortAssignments(gb.assignments, order) }
@@ -88,7 +36,8 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
   const [enrolling, setEnrolling] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
   const [decimals, setDecimals] = useState<AverageDecimals>(2)
-  const macro = useTypingMacro(status)
+  const [choosingFill, setChoosingFill] = useState(false)
+  const fill = useFill()
   const [assignmentOrder] = useState(getAssignmentOrder)
 
   useEffect(() => {
@@ -109,6 +58,12 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
     [courseId]
   )
 
+  // A finished fill records what was filled; reload to show it.
+  const { reload } = book
+  useEffect(() => {
+    if (fill.finishedRuns > 0) void reload()
+  }, [fill.finishedRuns, reload])
+
   if (courses.loading) return <p className="muted">Loading…</p>
   if (courses.error) return <p className="field-error" role="alert">{courses.error}</p>
   const list = courses.data ?? []
@@ -125,17 +80,18 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
   const gb = orderedBook(book.data, assignmentOrder)
   const readOnly = !!gb?.course.archived
 
-  const setScore = async (assignmentId: number, studentId: number, rawScore: Score | null, late: boolean) => {
-    await status.track(window.api.setRawScore({ assignmentId, studentId, rawScore, late }))
+  const setScore = async (assignmentId: number, studentId: number, rawScore: Score | null, marks: ScoreMarks) => {
+    await status.track(window.api.setRawScore({ assignmentId, studentId, rawScore, late: marks.late, incomplete: marks.incomplete }))
     book.setData((current) => {
       const cur = current!
       const previous = cur.scores.find((s) => s.assignmentId === assignmentId && s.studentId === studentId)
       // The service keeps the submitted date only while the score stays late.
       const record: ScoreRecord = { assignmentId, studentId, rawScore: rawScore! }
-      if (late) {
+      if (marks.late) {
         record.late = true
         record.submittedDate = previous?.late ? previous.submittedDate ?? null : null
       }
+      if (marks.incomplete) record.incomplete = true
       return {
         ...cur,
         scores: [
@@ -159,6 +115,16 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
   }
 
   const openStudent = (studentId: number) => navigate('students', { studentId })
+
+  const openPowerSchool = () => void window.api.openPowerSchool().catch((e: unknown) => status.fail(errorMessage(e)))
+  const fillControls: FillControls = {
+    running: fill.running,
+    readOnly,
+    onFill: (assignmentId) => {
+      if (gb) fill.start(gb.course.id, [assignmentId])
+    },
+    onLink: setEditing
+  }
 
   const closeAndReload = async () => {
     setEditing(null)
@@ -184,6 +150,10 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
           </label>
         </div>
         <div className="head-actions">
+          <button onClick={openPowerSchool} title="Open PowerSchool in its own window (sign in there once)">Open PowerSchool</button>
+          <button onClick={() => setChoosingFill(true)} disabled={!gb || readOnly || fill.running || gb.assignments.length === 0} title="Fill several assignments into PowerSchool, one after another">
+            Fill PowerSchool…
+          </button>
           <button onClick={() => void exportCsv()} disabled={!gb}>Export CSV</button>
           <button onClick={() => setShowArchived(true)} disabled={!gb}>Archived assignments</button>
           <button onClick={() => setEnrolling(true)} disabled={!gb || readOnly}>Add student</button>
@@ -199,8 +169,8 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
         ))}
       </div>
 
-      {tab === 'raw' && <p className="tab-note">Type raw scores here. This is the only place scores are entered. Enter saves and moves down; Esc cancels; leave blank for not yet graded (shown in red as empty). Type M for missing (counts as 0) or E for exempt (excluded).</p>}
-      {tab === 'ps' && <p className="tab-note">Read-only. 90%+ = 4, 70%+ = 3, 50%+ = 2, below 50% = 1. Change scores on the Raw Scores tab.</p>}
+      {tab === 'raw' && <p className="tab-note">Type raw scores here. This is the only place scores are entered. Enter saves and moves down; Esc cancels; leave blank for not yet graded (shown in red as empty). Type M for missing (counts as 0) or E for exempt (excluded). Add L after a score if it was late, I if it is incomplete, or both (26LI).</p>}
+      {tab === 'ps' && <p className="tab-note">Read-only. 90%+ = 4, 70%+ = 3, 50%+ = 2, below 50% = 1. Change scores on the Raw Scores tab. “Fill” opens the assignment in the PowerSchool window, types every grade in and saves it.</p>}
       {tab === 'stems' && (
         <div className="segmented" role="group" aria-label="Average precision">
           <button aria-pressed={decimals === 2} className={decimals === 2 ? 'active' : ''} onClick={() => setDecimals(2)}>2 decimals</button>
@@ -208,15 +178,6 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
         </div>
       )}
       {tab === 'stems' && <p className="tab-note">Read-only. Weighted average of PowerSchool grades per stem (weights are relative); ungraded and exempt work is ignored, missing counts as 0, and blank means nothing graded yet. The CSV export includes both the 2-decimal and the rounded value for each stem.</p>}
-      {macro.armed && tab === 'ps' && (
-        <p className="banner macro-banner" role="status">
-          <span>
-            <strong>{macro.armed.label}</strong>: {macro.armed.count} student{macro.armed.count === 1 ? '' : 's'} loaded. Click the top-left cell of the sheet in PowerTeacher, then press{' '}
-            <kbd>{showAccelerator(macro.armed.accelerator)}</kbd> and let go. Expires in {macro.secondsLeft}s.
-          </span>
-          <button onClick={macro.controls.onCancel}>Cancel</button>
-        </p>
-      )}
       {readOnly && <p className="banner">This course is archived, so it is read-only. Reactivate it in Courses to make changes.</p>}
 
       {book.error && <p className="field-error" role="alert">{book.error}</p>}
@@ -236,7 +197,7 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
       {gb && gb.students.length > 0 && (gb.assignments.length > 0 || tab === 'stems') && (
         <>
           {tab === 'raw' && <RawScoresGrid gb={gb} readOnly={readOnly} onEditAssignment={setEditing} onSetScore={setScore} onStudent={openStudent} />}
-          {tab === 'ps' && <PowerSchoolGrid gb={gb} macro={macro.controls} onStudent={openStudent} />}
+          {tab === 'ps' && <PowerSchoolGrid gb={gb} fill={fillControls} onStudent={openStudent} />}
           {tab === 'stems' && <StemAveragesGrid gb={gb} decimals={decimals} onStudent={openStudent} />}
         </>
       )}
@@ -247,6 +208,7 @@ export function GradebookPage({ initialCourseId, navigate }: { initialCourseId?:
       {gb && showArchived && (
         <ArchivedAssignmentsDialog gb={gb} readOnly={readOnly} onClose={() => setShowArchived(false)} onRestored={() => void book.reload()} />
       )}
+      {gb && choosingFill && <FillDialog gb={gb} onClose={() => setChoosingFill(false)} />}
       {gb && enrolling && <EnrolDialog course={gb.course} onClose={() => setEnrolling(false)} onDone={() => void closeAndReload()} />}
     </div>
   )

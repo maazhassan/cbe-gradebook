@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ScoreIndex, daysLate, formatAverage, formatDaysLate, formatDueDate, formatGrade, formatNumber, stemAveragesForStudent, toPowerSchoolGrade } from '@shared/grading'
-import type { Score } from '@shared/grading'
+import type { Score, ScoreMarks } from '@shared/grading'
 import type { GradebookAssignment, StudentDashboard } from '@shared/types'
 import type { Navigate } from '../App'
 import { errorMessage, getAssignmentOrder, sortAssignments } from '../hooks'
@@ -65,17 +65,17 @@ function LateList({ items, idx, studentId, editable, onChanged }: {
 }
 
 /** The Score column cell: badges and "x / max" until clicked, then the same input the gradebook grids use. */
-function EditableScore({ score, late, assignment, label, editable, onSave }: {
+function EditableScore({ score, marks, assignment, label, editable, onSave }: {
   score: Score | null
-  late: boolean
+  marks: ScoreMarks
   assignment: GradebookAssignment
   label: string
   editable: boolean
-  onSave: (value: Score | null, late: boolean) => Promise<void>
+  onSave: (value: Score | null, marks: ScoreMarks) => Promise<void>
 }) {
   const [editing, setEditing] = useState(false)
   if (editing) {
-    return <ScoreCell value={score} late={late} max={assignment.maxPoints} label={label} row={-1} col={-1} readOnly={!editable} onCommit={onSave} autoFocus onFinish={() => setEditing(false)} />
+    return <ScoreCell value={score} marks={marks} max={assignment.maxPoints} label={label} row={-1} col={-1} readOnly={!editable} onCommit={onSave} autoFocus onFinish={() => setEditing(false)} />
   }
   return (
     <td
@@ -93,7 +93,11 @@ function EditableScore({ score, late, assignment, label, editable, onSave }: {
       {score === null ? <span className="muted">Not yet graded</span>
         : score === 'M' ? <span className="is-missing mark-tag">Missing</span>
         : score === 'E' ? <span className="is-exempt mark-tag">Exempt</span>
-        : <>{formatNumber(score)} / {formatNumber(assignment.maxPoints)}{late && <> <span className="is-late mark-tag">Late</span></>}</>}
+        : <>
+            {formatNumber(score)} / {formatNumber(assignment.maxPoints)}
+            {marks.late && <> <span className="is-late mark-tag">Late</span></>}
+            {marks.incomplete && <> <span className="is-incomplete mark-tag">Incomplete</span></>}
+          </>}
     </td>
   )
 }
@@ -140,11 +144,12 @@ export function StudentGrades({ dashboard, navigate, onChanged }: { dashboard: S
                         <td>{formatDueDate(a.dueDate)}</td>
                         <EditableScore
                           score={score}
-                          late={idx.isLate(studentId, a.id)}
+                          marks={idx.marks(studentId, a.id)}
                           assignment={a}
                           label={`${a.name}, out of ${formatNumber(a.maxPoints)}`}
                           editable={!c.course.archived}
-                          onSave={(rawScore, late) => status.track(window.api.setRawScore({ assignmentId: a.id, studentId, rawScore, late }).then(onChanged))}
+                          onSave={(rawScore, marks) =>
+                            status.track(window.api.setRawScore({ assignmentId: a.id, studentId, rawScore, late: marks.late, incomplete: marks.incomplete }).then(onChanged))}
                         />
                         <td className={grade ? `value-cell g${grade}` : 'value-cell'}>{formatGrade(grade)}</td>
                       </tr>
@@ -155,6 +160,7 @@ export function StudentGrades({ dashboard, navigate, onChanged }: { dashboard: S
             )}
             <MarkedList title="Missing assignments" note="Counted as 0 in the averages below." cls="is-missing" items={marked(assignments, idx, studentId, 'M')} />
             <LateList items={assignments.filter((a) => idx.isLate(studentId, a.id))} idx={idx} studentId={studentId} editable={!c.course.archived} onChanged={onChanged} />
+            <MarkedList title="Incomplete assignments" note="Scored as entered." cls="is-incomplete" items={assignments.filter((a) => idx.isIncomplete(studentId, a.id))} />
             <MarkedList title="Exempt assignments" note="Excluded from the averages below." cls="is-exempt" items={marked(assignments, idx, studentId, 'E')} />
             <h4>Weighted stem averages</h4>
             <table className="list-table compact stem-table">

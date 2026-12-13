@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { parsePositiveNumber, validateDueDate, validateMaxPoints, validateWeight } from '@shared/grading'
+import { assignmentUrl, parseAssignmentUrl } from '@shared/powerschool'
 import type { CourseGradebook, GradebookAssignment } from '@shared/types'
 import { errorMessage } from '../hooks'
 import { Modal, useConfirm } from './Modal'
@@ -18,7 +19,11 @@ export function AssignmentDialog(props: {
   const [weight, setWeight] = useState(String(assignment?.weight ?? 1))
   const [dueDate, setDueDate] = useState(assignment?.dueDate ?? '')
   const [stemIds, setStemIds] = useState<number[]>(assignment?.stemIds ?? [])
-  const [errors, setErrors] = useState<{ name?: string; max?: string; weight?: string; dueDate?: string; form?: string }>({})
+  const sectionId = gb.course.powerSchoolSectionId
+  const initialLink = assignment?.psAssignmentId && sectionId ? assignmentUrl({ sectionId, assignmentId: assignment.psAssignmentId }) : ''
+  const [psUrl, setPsUrl] = useState(initialLink)
+  const [psFound, setPsFound] = useState<string | null>(null)
+  const [errors, setErrors] = useState<{ name?: string; max?: string; weight?: string; dueDate?: string; ps?: string; form?: string }>({})
   const [busy, setBusy] = useState(false)
 
   // New assignments may only use active stems; existing links to inactive stems stay visible.
@@ -32,18 +37,39 @@ export function AssignmentDialog(props: {
       name: name.trim() ? undefined : 'Enter a name.',
       max: maxPoints === null ? 'Enter a number greater than 0.' : validateMaxPoints(maxPoints) ?? undefined,
       weight: validateWeight(w) ?? undefined,
-      dueDate: validateDueDate(dueDate) ?? undefined
+      dueDate: validateDueDate(dueDate) ?? undefined,
+      ps: psUrl.trim() && !parseAssignmentUrl(psUrl) ? 'This isn’t a PowerSchool score page link (it should contain “score_assignment”).' : undefined
     }
-    if (next.name || next.max || next.weight || next.dueDate) return setErrors(next)
+    if (next.name || next.max || next.weight || next.dueDate || next.ps) return setErrors(next)
     setBusy(true)
     try {
-      const input = { name: name.trim(), maxPoints: maxPoints!, weight: w, dueDate, stemIds }
+      const linkChanged = psUrl.trim() !== initialLink
+      const input = { name: name.trim(), maxPoints: maxPoints!, weight: w, dueDate, stemIds, ...(linkChanged ? { powerSchoolUrl: psUrl.trim() } : {}) }
       if (assignment) await window.api.updateAssignment({ id: assignment.id, ...input })
       else await window.api.createAssignment({ courseId: gb.course.id, ...input })
       onSaved()
     } catch (err) {
       setErrors({ form: errorMessage(err) })
       setBusy(false)
+    }
+  }
+
+  const takeOpenPage = async () => {
+    try {
+      const page = await window.api.getPowerSchoolPage()
+      if (!page) {
+        setErrors((e) => ({ ...e, ps: 'The PowerSchool window isn’t open. Click “Open PowerSchool”, go to this assignment’s score page, then try again.' }))
+        return
+      }
+      if (!parseAssignmentUrl(page.url)) {
+        setErrors((e) => ({ ...e, ps: 'The PowerSchool window isn’t on an assignment’s score page. Open the assignment there, then try again.' }))
+        return
+      }
+      setPsUrl(page.url)
+      setPsFound(page.assignmentName)
+      setErrors((e) => ({ ...e, ps: undefined }))
+    } catch (err) {
+      setErrors((e) => ({ ...e, ps: errorMessage(err) }))
     }
   }
 
@@ -108,6 +134,28 @@ export function AssignmentDialog(props: {
           </div>
           <span className="hint">With no stems, the assignment is shown but counts toward no stem average.</span>
         </fieldset>
+        <div className="field">
+          <span id="ps-link-label">PowerSchool link</span>
+          <div className="input-with-button">
+            <input
+              aria-labelledby="ps-link-label"
+              value={psUrl}
+              onChange={(e) => {
+                setPsUrl(e.target.value)
+                setPsFound(null)
+              }}
+              placeholder="https://sis.cbe.ab.ca/teachers/index.html#/classes/assignments/score_assignment?…"
+              aria-invalid={!!errors.ps}
+              spellCheck={false}
+            />
+            <button type="button" onClick={() => void takeOpenPage()} title="Use the score page that is open in the PowerSchool window">
+              Use page open in PowerSchool
+            </button>
+          </div>
+          {psFound && <span className="hint">PowerSchool assignment: <strong>{psFound}</strong></span>}
+          <span className="hint">The assignment’s score page in PowerSchool. Needed to fill it automatically; leave blank to unlink.</span>
+          {errors.ps && <span className="field-error">{errors.ps}</span>}
+        </div>
         {errors.form && <p className="field-error" role="alert">{errors.form}</p>}
         <div className="form-actions">
           {assignment && (
